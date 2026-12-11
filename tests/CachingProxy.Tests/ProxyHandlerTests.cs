@@ -90,15 +90,16 @@ public class ProxyHandlerTests
     }
 
     [Fact]
-    public async Task Cache_hit_keeps_the_original_status_and_content_type()
+    public async Task Cache_hit_keeps_the_original_headers()
     {
-        _origin.Respond(HttpStatusCode.Created, "{}", "application/json");
+        _origin.Respond(HttpStatusCode.OK, "{}", "application/json");
+        _origin.ExtraResponseHeaders["ETag"] = "\"v1\"";
         await SendAsync("GET", "/items");
 
         var hit = await SendAsync("GET", "/items");
 
         Assert.Equal("HIT", hit.Headers["X-Cache"]);
-        Assert.Equal(201, hit.StatusCode);
+        Assert.Equal("\"v1\"", hit.Headers["ETag"]);
         Assert.StartsWith("application/json", hit.Headers["Content-Type"]);
     }
 
@@ -138,10 +139,81 @@ public class ProxyHandlerTests
         Assert.False(response.Headers.ContainsKey("Connection"));
     }
 
-    private async Task<ProxyResult> SendAsync(string method, string path, string query = "", string? body = null)
+    [Theory]
+    [InlineData("Authorization", "Bearer user-a")]
+    [InlineData("Cookie", "session=user-a")]
+    public async Task Requests_with_credentials_are_not_cached(string header, string value)
+    {
+        _origin.Respond(HttpStatusCode.OK, "user a's data");
+
+        await SendAsync("GET", "/me", headers: new() { [header] = value });
+        await SendAsync("GET", "/me");
+
+        Assert.Equal(2, _origin.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("Set-Cookie", "session=abc")]
+    [InlineData("Cache-Control", "private")]
+    [InlineData("Cache-Control", "no-store")]
+    [InlineData("Vary", "Accept-Language")]
+    public async Task Responses_marked_private_are_not_cached(string header, string value)
+    {
+        _origin.Respond(HttpStatusCode.OK, "personal");
+        _origin.ExtraResponseHeaders[header] = value;
+
+        await SendAsync("GET", "/me");
+        await SendAsync("GET", "/me");
+
+        Assert.Equal(2, _origin.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Accept_Encoding_is_part_of_the_cache_key()
+    {
+        _origin.Respond(HttpStatusCode.OK, "body");
+        _origin.ExtraResponseHeaders["Vary"] = "Accept-Encoding";
+
+        await SendAsync("GET", "/a", headers: new() { ["Accept-Encoding"] = "gzip" });
+        await SendAsync("GET", "/a");
+        var hit = await SendAsync("GET", "/a");
+
+        Assert.Equal(2, _origin.Requests.Count);
+        Assert.Equal("HIT", hit.Headers["X-Cache"]);
+    }
+
+    [Fact]
+    public async Task Range_requests_are_not_cached()
+    {
+        _origin.Respond(HttpStatusCode.PartialContent, "first bytes");
+
+        await SendAsync("GET", "/video", headers: new() { ["Range"] = "bytes=0-9" });
+        _origin.Respond(HttpStatusCode.OK, "whole file");
+        var full = await SendAsync("GET", "/video");
+
+        Assert.Equal(200, full.StatusCode);
+        Assert.Equal("whole file", full.Body);
+    }
+
+    [Fact]
+    public async Task Only_200_responses_are_cached()
+    {
+        _origin.Respond(HttpStatusCode.Created, "created");
+
+        await SendAsync("GET", "/b");
+        await SendAsync("GET", "/b");
+
+        Assert.Equal(2, _origin.Requests.Count);
+    }
+
+    private async Task<ProxyResult> SendAsync(string method, string path, string query = "", string? body = null, Dictionary<string, string>? headers = null)
     {
         var context = new DefaultHttpContext();
         context.Request.Method = method;
+        foreach (var (name, value) in headers ?? [])
+        {
+            context.Request.Headers[name] = value;
+        }
         context.Request.Path = path;
         context.Request.QueryString = new QueryString(query);
         if (body is not null)
