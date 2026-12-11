@@ -89,6 +89,55 @@ public class ProxyHandlerTests
         Assert.Equal(2, _origin.Requests.Count);
     }
 
+    [Fact]
+    public async Task Cache_hit_keeps_the_original_status_and_content_type()
+    {
+        _origin.Respond(HttpStatusCode.Created, "{}", "application/json");
+        await SendAsync("GET", "/items");
+
+        var hit = await SendAsync("GET", "/items");
+
+        Assert.Equal("HIT", hit.Headers["X-Cache"]);
+        Assert.Equal(201, hit.StatusCode);
+        Assert.StartsWith("application/json", hit.Headers["Content-Type"]);
+    }
+
+    [Fact]
+    public async Task Only_GET_responses_are_cached()
+    {
+        _origin.Respond(HttpStatusCode.OK, "created");
+
+        await SendAsync("POST", "/orders", body: "{}");
+        await SendAsync("POST", "/orders", body: "{}");
+        await SendAsync("GET", "/orders");
+
+        Assert.Equal(3, _origin.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Request_body_and_content_type_are_forwarded()
+    {
+        _origin.Respond(HttpStatusCode.OK, "ok");
+
+        await SendAsync("POST", "/orders", body: "{\"qty\":2}");
+
+        Assert.Equal("{\"qty\":2}", _origin.RequestBodies.Single());
+        Assert.Equal("application/json", _origin.Requests.Single().Content!.Headers.ContentType!.MediaType);
+    }
+
+    [Fact]
+    public async Task Hop_by_hop_headers_from_the_origin_are_not_copied()
+    {
+        _origin.Respond(HttpStatusCode.OK, "chunked");
+        _origin.ExtraResponseHeaders["Transfer-Encoding"] = "chunked";
+        _origin.ExtraResponseHeaders["Connection"] = "close";
+
+        var response = await SendAsync("GET", "/stream");
+
+        Assert.False(response.Headers.ContainsKey("Transfer-Encoding"));
+        Assert.False(response.Headers.ContainsKey("Connection"));
+    }
+
     private async Task<ProxyResult> SendAsync(string method, string path, string query = "", string? body = null)
     {
         var context = new DefaultHttpContext();
@@ -123,6 +172,7 @@ public class ProxyHandlerTests
 
         public List<HttpRequestMessage> Requests { get; } = [];
         public List<string?> RequestBodies { get; } = [];
+        public Dictionary<string, string> ExtraResponseHeaders { get; } = [];
 
         public void Respond(HttpStatusCode status, string body, string contentType = "text/plain") =>
             _respond = () => new HttpResponseMessage(status)
@@ -136,7 +186,12 @@ public class ProxyHandlerTests
         {
             Requests.Add(request);
             RequestBodies.Add(request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken));
-            return _respond!();
+            var response = _respond!();
+            foreach (var (name, value) in ExtraResponseHeaders)
+            {
+                response.Headers.TryAddWithoutValidation(name, value);
+            }
+            return response;
         }
     }
 }
