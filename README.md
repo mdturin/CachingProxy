@@ -1,89 +1,73 @@
-# Caching Proxy [RoadMap](https://roadmap.sh/projects/caching-server)
+# Caching Proxy
 
-This project is a simple caching HTTP proxy server. It forwards requests to a specified origin server, caches the responses, and serves cached responses for subsequent requests. It also includes an administrative endpoint to clear the cache.
+[![CI](https://github.com/mdturin/CachingProxy/actions/workflows/ci.yml/badge.svg)](https://github.com/mdturin/CachingProxy/actions/workflows/ci.yml)
+![.NET 8](https://img.shields.io/badge/.NET-8-512BD4)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE.txt)
 
-## Features
-
-- Forward HTTP requests to an origin server.
-- Cache responses and serve them for subsequent requests.
-- Administrative endpoint to clear the cache.
-- Support for dynamic port and origin URL through command-line arguments.
-
-## Prerequisites
-
-- .NET 6.0 SDK or later
-- An origin server to forward requests to.
-
-## Installation
-
-1. Clone the repository:
+A caching HTTP proxy in ASP.NET Core. It forwards requests to an origin server, caches shared GET responses, and serves repeats from memory. Built for the [roadmap.sh caching server](https://roadmap.sh/projects/caching-server) project.
 
 ```
-git clone <repository-url>
-```
-
-2. Navigate to the project directory:
-
-```
-cd <project-directory>
-```
-
-3. Build the project:
-
-```
-dotnet build
+client ──► proxy :3000 ──(MISS)──► origin
+              │  ▲
+              └──┘ HIT: same status, headers and body from the in-memory cache
 ```
 
 ## Usage
-To start the caching proxy server, you need to provide the port and the origin URL as arguments:
 
-```
-dotnet run --port <number> --origin <url>
-```
+Needs the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
 
-For example:
-```
-dotnet run --port 3000 --origin https://example.com
-```
+```bash
+# Start the proxy on port 3000 in front of https://dummyjson.com
+dotnet run --project src/CachingProxy -- --port 3000 --origin https://dummyjson.com
 
-Arguments
-- --port <number>: The port on which the proxy server will listen.
-- --origin <url>: The origin server to forward the requests to.
-- --clear-cache: Clears the cache without starting the server.
+curl -i http://localhost:3000/products/1   # X-Cache: MISS
+curl -i http://localhost:3000/products/1   # X-Cache: HIT
 
-## Administrative Endpoints
-You can clear the cache via an HTTP request:
-```
-GET /admin/clear-cache
-```
-
-To manually clear the cache via the command line:
-```
-dotnet run --clear-cache
-```
-This will send a request to http://localhost:<port>/admin/clear-cache to clear the cache.
-
-## Example
-1. Start the proxy server on port 3000, forwarding requests to https://example.com:
-```
-dotnet run --port 3000 --origin https://example.com
-```
-2. Make requests to http://localhost:3000/<path> to get cached responses from the origin.
-3. Clear the cache by sending a request to:
-```
+# Clear the cache: over HTTP, or from a second terminal
 curl http://localhost:3000/admin/clear-cache
+dotnet run --project src/CachingProxy -- --clear-cache   # talks to port 3000
 ```
 
-## Cache Behavior
-- If a request is cached, the proxy will respond with a cached copy and include the header X-Cache: HIT.
-- If a request is not cached, it will be forwarded to the origin server, and the response will be cached if the origin server responds successfully. The response will include the header X-Cache: MISS.
+| Argument | Meaning |
+|---|---|
+| `--port <number>` | Port the proxy listens on |
+| `--origin <url>` | Server to forward requests to |
+| `--clear-cache` | Ask a running proxy on port 3000 to empty its cache, then exit |
 
-## Error Handling
-If an error occurs while forwarding the request, the server will return a 502 Bad Gateway status code and an error message.
+## Cache behaviour
+
+- Only **GET** responses with status **200** are cached. Other methods always go to the origin.
+- Nothing meant for one user is cached: requests with `Authorization`, `Cookie` or `Range`, and responses with `Set-Cookie`, `Cache-Control: private` / `no-store`, or a `Vary` on anything but `Accept-Encoding`.
+- The cache key is the path, query string and `Accept-Encoding`, so `/products?page=1` and `?page=2`, or gzip and plain bodies, are cached apart.
+- A hit replays the original **status code, headers and body**, with `X-Cache: HIT`. A forwarded response has `X-Cache: MISS`.
+- Request bodies and their `Content-Type` are forwarded. Hop-by-hop headers (`Connection`, `Transfer-Encoding`, …) are not passed on.
+- If the origin cannot be reached, the proxy answers **502 Bad Gateway**. `--origin` must be an absolute `http` or `https` URL.
+
+## Limits
+
+This is a learning project, not a production proxy:
+
+- The cache lives in memory with no size cap or expiry. Clear it with the admin endpoint.
+- `/admin/clear-cache` has no authentication, and the proxy listens on all interfaces. Run it on a trusted network only.
+
+## Code
+
+```
+src/CachingProxy/
+  Program.cs              wires up the host, the admin endpoint and the --clear-cache command
+  CommandLineOptions.cs   parses --port / --origin / --clear-cache
+  ProxyHandler.cs         forwarding, caching and header rules
+tests/CachingProxy.Tests/ xUnit tests with a stub origin (no network)
+```
+
+## Tests
+
+```bash
+dotnet test
+```
+
+30 tests cover argument parsing and the cache rules above. GitHub Actions runs them on every push and pull request.
 
 ## License
-This project is licensed under the MIT License.
 
-```
-This `README.md` provides a clear overview of the project, usage instructions, and examples to help users understand how to work with the caching proxy.
-```
+[MIT](LICENSE.txt)
