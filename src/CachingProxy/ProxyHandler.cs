@@ -4,7 +4,8 @@ using System.Net;
 namespace CachingProxy;
 
 /// <summary>
-/// Forwards a request to the origin and caches successful GET responses by path and query.
+/// Forwards a request to the origin and caches shared, full (200) GET responses.
+/// The cache key is path + query + Accept-Encoding.
 /// </summary>
 public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogger<ProxyHandler> logger)
 {
@@ -24,10 +25,11 @@ public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogge
     public async Task HandleAsync(HttpContext context)
     {
         var requestPath = context.Request.Path + context.Request.QueryString;
-        var isCacheable = HttpMethods.IsGet(context.Request.Method);
+        var isCacheable = IsCacheableRequest(context.Request);
+        var cacheKey = $"{requestPath}|{context.Request.Headers.AcceptEncoding}";
         logger.LogInformation("Received {Method} {Path}", context.Request.Method, requestPath);
 
-        if (isCacheable && _cache.TryGetValue(requestPath, out var cached))
+        if (isCacheable && _cache.TryGetValue(cacheKey, out var cached))
         {
             logger.LogInformation("Serving from cache");
             await WriteAsync(context, cached, "HIT");
@@ -47,9 +49,9 @@ public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogge
                     .ToArray(),
                 await originResponse.Content.ReadAsByteArrayAsync(context.RequestAborted));
 
-            if (isCacheable && originResponse.IsSuccessStatusCode)
+            if (isCacheable && IsShareableResponse(originResponse))
             {
-                _cache[requestPath] = response;
+                _cache[cacheKey] = response;
             }
 
             await WriteAsync(context, response, "MISS");
@@ -60,6 +62,26 @@ public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogge
             context.Response.StatusCode = (int)HttpStatusCode.BadGateway;
             await context.Response.WriteAsync("Error forwarding request.");
         }
+    }
+
+    // Requests with credentials get answers meant for one user; a range gets part of a body.
+    private static bool IsCacheableRequest(HttpRequest request) =>
+        HttpMethods.IsGet(request.Method)
+        && !request.Headers.ContainsKey("Authorization")
+        && !request.Headers.ContainsKey("Cookie")
+        && !request.Headers.ContainsKey("Range");
+
+    private static bool IsShareableResponse(HttpResponseMessage response)
+    {
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.Contains("Set-Cookie"))
+            return false;
+
+        var cacheControl = response.Headers.CacheControl;
+        if (cacheControl is { Private: true } or { NoStore: true })
+            return false;
+
+        // Accept-Encoding is in the key; a response that varies on anything else is not cached.
+        return response.Headers.Vary.All(h => h.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase));
     }
 
     private HttpRequestMessage CreateOriginRequest(HttpContext context, string requestPath)

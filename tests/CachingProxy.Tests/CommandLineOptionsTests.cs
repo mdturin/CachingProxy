@@ -33,6 +33,8 @@ public class CommandLineOptionsTests
     [InlineData("--port", "0", "--origin", "http://example.com")]
     [InlineData("--port", "3000", "--target", "http://example.com")]
     [InlineData("--clear-cache", "--port", "3000")]
+    [InlineData("--port", "3000", "--origin", "example.com")]
+    [InlineData("--port", "3000", "--origin", "ftp://example.com")]
     public void Rejects_invalid_arguments(params string[] args)
     {
         Assert.False(CommandLineOptions.TryParse(args, out var options));

@@ -39,10 +39,14 @@ public sealed record CommandLineOptions(int Port, string? OriginUrl, bool ClearC
             }
         }
 
-        if (port <= 0 || string.IsNullOrEmpty(originUrl))
+        if (port <= 0 || !IsHttpUrl(originUrl))
             return false;
 
         options = new CommandLineOptions(port, originUrl, ClearCache: false);
         return true;
     }
+
+    private static bool IsHttpUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 }

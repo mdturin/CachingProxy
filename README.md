@@ -4,7 +4,7 @@
 ![.NET 8](https://img.shields.io/badge/.NET-8-512BD4)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE.txt)
 
-A caching HTTP proxy in ASP.NET Core. It forwards requests to an origin server, caches successful GET responses, and serves repeats from memory. Built for the [roadmap.sh caching server](https://roadmap.sh/projects/caching-server) project.
+A caching HTTP proxy in ASP.NET Core. It forwards requests to an origin server, caches shared GET responses, and serves repeats from memory. Built for the [roadmap.sh caching server](https://roadmap.sh/projects/caching-server) project.
 
 ```
 client ──► proxy :3000 ──(MISS)──► origin
@@ -36,11 +36,19 @@ dotnet run --project src/CachingProxy -- --clear-cache   # talks to port 3000
 
 ## Cache behaviour
 
-- Only **GET** responses with a **2xx** status are cached. Other methods always go to the origin.
-- The cache key is the path plus query string, so `/products?page=1` and `?page=2` are cached apart.
+- Only **GET** responses with status **200** are cached. Other methods always go to the origin.
+- Nothing meant for one user is cached: requests with `Authorization`, `Cookie` or `Range`, and responses with `Set-Cookie`, `Cache-Control: private` / `no-store`, or a `Vary` on anything but `Accept-Encoding`.
+- The cache key is the path, query string and `Accept-Encoding`, so `/products?page=1` and `?page=2`, or gzip and plain bodies, are cached apart.
 - A hit replays the original **status code, headers and body**, with `X-Cache: HIT`. A forwarded response has `X-Cache: MISS`.
 - Request bodies and their `Content-Type` are forwarded. Hop-by-hop headers (`Connection`, `Transfer-Encoding`, …) are not passed on.
-- If the origin cannot be reached, the proxy answers **502 Bad Gateway**.
+- If the origin cannot be reached, the proxy answers **502 Bad Gateway**. `--origin` must be an absolute `http` or `https` URL.
+
+## Limits
+
+This is a learning project, not a production proxy:
+
+- The cache lives in memory with no size cap or expiry. Clear it with the admin endpoint.
+- `/admin/clear-cache` has no authentication, and the proxy listens on all interfaces. Run it on a trusted network only.
 
 ## Code
 
@@ -58,7 +66,7 @@ tests/CachingProxy.Tests/ xUnit tests with a stub origin (no network)
 dotnet test
 ```
 
-19 tests cover argument parsing and the cache rules above. GitHub Actions runs them on every push and pull request.
+30 tests cover argument parsing and the cache rules above. GitHub Actions runs them on every push and pull request.
 
 ## License
 
