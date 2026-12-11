@@ -4,11 +4,18 @@ using System.Net;
 namespace CachingProxy;
 
 /// <summary>
-/// Forwards a request to the origin and caches successful responses by path and query.
+/// Forwards a request to the origin and caches successful GET responses by path and query.
 /// </summary>
 public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogger<ProxyHandler> logger)
 {
-    private readonly ConcurrentDictionary<string, byte[]> _cache = new();
+    // Headers that describe one connection, not the message; a proxy must not pass them on.
+    private static readonly HashSet<string> HopByHopHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+        "TE", "Trailer", "Transfer-Encoding", "Upgrade"
+    };
+
+    private readonly ConcurrentDictionary<string, CachedResponse> _cache = new();
 
     public int CachedCount => _cache.Count;
 
@@ -17,59 +24,78 @@ public sealed class ProxyHandler(HttpClient httpClient, string originUrl, ILogge
     public async Task HandleAsync(HttpContext context)
     {
         var requestPath = context.Request.Path + context.Request.QueryString;
-        logger.LogInformation("Received request: {Path}", requestPath);
+        var isCacheable = HttpMethods.IsGet(context.Request.Method);
+        logger.LogInformation("Received {Method} {Path}", context.Request.Method, requestPath);
 
-        if (_cache.TryGetValue(requestPath, out var cachedResponse))
+        if (isCacheable && _cache.TryGetValue(requestPath, out var cached))
         {
             logger.LogInformation("Serving from cache");
-            context.Response.Headers["X-Cache"] = "HIT";
-            await context.Response.Body.WriteAsync(cachedResponse);
+            await WriteAsync(context, cached, "HIT");
             return;
         }
 
-        var originRequest = new HttpRequestMessage
-        {
-            RequestUri = new Uri(originUrl + requestPath),
-            Method = new HttpMethod(context.Request.Method)
-        };
-
-        foreach (var header in context.Request.Headers)
-        {
-            if (!header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
-            {
-                originRequest.Headers.TryAddWithoutValidation(header.Key, [.. header.Value]);
-            }
-        }
+        using var originRequest = CreateOriginRequest(context, requestPath);
 
         try
         {
-            var originResponse = await httpClient.SendAsync(originRequest);
-            var responseBody = await originResponse.Content.ReadAsByteArrayAsync();
+            using var originResponse = await httpClient.SendAsync(originRequest, context.RequestAborted);
+            var response = new CachedResponse(
+                (int)originResponse.StatusCode,
+                originResponse.Headers.Concat(originResponse.Content.Headers)
+                    .Where(h => !HopByHopHeaders.Contains(h.Key))
+                    .Select(h => KeyValuePair.Create(h.Key, h.Value.ToArray()))
+                    .ToArray(),
+                await originResponse.Content.ReadAsByteArrayAsync(context.RequestAborted));
 
-            if (originResponse.IsSuccessStatusCode)
+            if (isCacheable && originResponse.IsSuccessStatusCode)
             {
-                _cache[requestPath] = responseBody;
+                _cache[requestPath] = response;
             }
 
-            foreach (var header in originResponse.Headers)
-            {
-                context.Response.Headers[header.Key] = header.Value.ToArray();
-            }
-
-            foreach (var header in originResponse.Content.Headers)
-            {
-                context.Response.Headers[header.Key] = header.Value.ToArray();
-            }
-
-            context.Response.StatusCode = (int)originResponse.StatusCode;
-            context.Response.Headers["X-Cache"] = "MISS";
-            await context.Response.Body.WriteAsync(responseBody);
+            await WriteAsync(context, response, "MISS");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !context.RequestAborted.IsCancellationRequested)
         {
             logger.LogError(ex, "Error forwarding {Path}", requestPath);
             context.Response.StatusCode = (int)HttpStatusCode.BadGateway;
             await context.Response.WriteAsync("Error forwarding request.");
         }
     }
+
+    private HttpRequestMessage CreateOriginRequest(HttpContext context, string requestPath)
+    {
+        var originRequest = new HttpRequestMessage(new HttpMethod(context.Request.Method), originUrl + requestPath);
+
+        if (context.Request.ContentLength > 0 || context.Request.Headers.ContainsKey("Transfer-Encoding"))
+        {
+            originRequest.Content = new StreamContent(context.Request.Body);
+        }
+
+        foreach (var header in context.Request.Headers)
+        {
+            if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) || HopByHopHeaders.Contains(header.Key))
+                continue;
+
+            // Content headers (Content-Type, Content-Length) belong on the content, not the request.
+            if (!originRequest.Headers.TryAddWithoutValidation(header.Key, [.. header.Value]))
+            {
+                originRequest.Content?.Headers.TryAddWithoutValidation(header.Key, [.. header.Value]);
+            }
+        }
+
+        return originRequest;
+    }
+
+    private static async Task WriteAsync(HttpContext context, CachedResponse response, string cacheStatus)
+    {
+        context.Response.StatusCode = response.StatusCode;
+        foreach (var (name, values) in response.Headers)
+        {
+            context.Response.Headers[name] = values;
+        }
+        context.Response.Headers["X-Cache"] = cacheStatus;
+        await context.Response.Body.WriteAsync(response.Body, context.RequestAborted);
+    }
+
+    private sealed record CachedResponse(int StatusCode, KeyValuePair<string, string[]>[] Headers, byte[] Body);
 }
